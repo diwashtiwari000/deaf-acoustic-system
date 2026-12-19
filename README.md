@@ -129,3 +129,5 @@ The device gives a deaf or hard-of-hearing person awareness of important sounds 
 14. Conclusion
 By combining an ESP32-32X, an INMP441 microphone, a TB6612FNG driver, a coin vibration motor and an Edge Impulse model, the project turns environmental sounds into meaningful touch signals. Its central idea is recognizing different kinds of sounds instead of only detecting loud noise, so that the user knows what happened as well as that something happened.
 we are in testing phase.
+Now our ml model is being diagonosed.
+
