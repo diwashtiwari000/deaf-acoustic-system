@@ -1,6 +1,6 @@
 Smart Deaf Assistance System
 An AI-powered environmental sound recognition and vibration alert device
-Team: [Srijaninas 2] | Members: [DIWASH,NIRVAN,ANANDA,PRITESH] | Hackathon: [ ISTS SOS hackathon] | Date: [19 December]
+Team: [Srijaninas 2] | Members: [DIWASH,NIRVAN,ANANDA,PRITESH] | Hackathon: [ ISTS SOS hackathon] | Date: [19 December,2026]
 1. Summary
 The Smart Deaf Assistance System is a low-cost, portable assistive device that listens to the environment, recognizes important sounds with a machine-learning model running on a microcontroller, and tells the user what happened through distinct vibration patterns. It currently recognizes four important sounds (a person calling, a doorbell, a fire alarm and a vehicle horn) and ignores ordinary background noise.
 The whole system runs on the device itself (edge AI). It needs no internet connection, no phone and no cloud service.
