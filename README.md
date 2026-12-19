@@ -128,4 +128,4 @@ We state these openly:
 The device gives a deaf or hard-of-hearing person awareness of important sounds that they would otherwise miss, using hardware that costs little and works offline. It demonstrates how embedded systems, digital audio, machine learning and tactile feedback can be combined to address a real accessibility problem.
 14. Conclusion
 By combining an ESP32-32X, an INMP441 microphone, a TB6612FNG driver, a coin vibration motor and an Edge Impulse model, the project turns environmental sounds into meaningful touch signals. Its central idea is recognizing different kinds of sounds instead of only detecting loud noise, so that the user knows what happened as well as that something happened.
-•	
+we are in testing phase.
