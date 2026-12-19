@@ -1,0 +1,258 @@
+// SOUND ALERT WEARABLE - version 7 DEBUG (your timing rules + shows the reason for every buzz)
+// Board: ESP32 Dev Module, ESP32 Arduino core 3.x, Serial Monitor 115200 baud.
+// Tools -> Partition Scheme: Huge APP (3MB No OTA/1MB SPIFFS)
+// Pins: mic WS=D4, SCK=D5, SD=D18 | motor PWMA=TX2 (GPIO17) | mute button=D19
+//
+// YOUR LABELS (exactly as set in Edge Impulse):
+//   peoplecalling -> 1 buzz        (heard ~1.5 s)
+//   doorbell      -> 2 buzzes      (heard ~4 s)
+//   firealarm     -> 3 buzzes      (heard ~4 s)
+//   horn          -> 2 long buzzes (heard ~4 s)
+//   noise         -> NO buzz
+// Matching ignores capitals, spaces, - and _, and also accepts the
+// old spelling "firealam", so small spelling differences do not matter.
+
+#include <Arduino.h>
+#include <ctype.h>
+#include <math.h>
+#include <string.h>
+#include "driver/i2s_std.h"
+#include <diwashtiwari000-project-1_inferencing.h>
+
+// Volume gate: sounds quieter than this are ignored (background noise).
+// Watch "level=" in the Serial Monitor: set GATE_RMS above the level of your quiet room,
+// and below the level of your doorbell/alarm/horn.
+#define GATE_RMS 150
+#define USE_BUTTON 0     // 0 = mute button OFF while testing (a noisy button wire can cause random buzzes). Set 1 later
+#define DEBUG_SCORES 1   // 1 = print every label score each time; set 0 later
+
+#define PIN_WS 4
+#define PIN_SCK 5
+#define PIN_SD 18
+#define PIN_PWMA 17  // TX2
+#define PIN_BTN 19
+#define MAX_DUTY 100  // lower to 85 or 70 if the board resets on a buzz
+#define WIN EI_CLASSIFIER_RAW_SAMPLE_COUNT
+#define HOP (WIN / 4)   // AI checks 4 times per window = faster reaction
+static_assert(EI_CLASSIFIER_FREQUENCY == 16000, "Model is not 16 kHz");
+
+enum SoundClass : uint8_t { C_NONE = 0, C_VOICE, C_DOORBELL, C_ALARM, C_EMERGENCY, C_COUNT };
+struct Pattern { uint8_t pulses; uint16_t onMs; uint16_t gapMs; };
+const Pattern PATTERNS[C_COUNT] = { {0,0,0}, {1,250,0}, {2,180,180}, {3,180,180}, {2,900,250} };
+const float CONF_MIN = 0.85f;   // AI must be 85% sure
+// How long (ms) a sound must keep being heard before the motor buzzes.
+// Order: none, people calling, doorbell, fire alarm, horn
+const uint32_t HOLD_MS[C_COUNT]     = {0, 1500, 4000, 4000, 4000};   // YOUR RULE: people calling ~1.5 s, doorbell/fire alarm/horn ~4 s. Shorter sounds are ignored
+// Wait time (ms) before the same sound can buzz again
+const uint32_t COOLDOWN_MS[C_COUNT] = {0, 3000, 5000, 5000, 5000};
+
+static i2s_chan_handle_t rx;
+static int16_t *ring, *win;
+static volatile uint32_t wr = 0;
+static SemaphoreHandle_t ringMx;
+static QueueHandle_t hapticQ;
+static volatile bool haptBusy = false, muted = false;
+static volatile uint32_t quietUntil = 0;
+static SoundClass labelMap[EI_CLASSIFIER_LABEL_COUNT];
+
+static inline int16_t toS16(int32_t v) {
+  v >>= 14;  // gain, tune if the model hears too little or too much
+  if (v > 32767) v = 32767;
+  if (v < -32768) v = -32768;
+  return (int16_t)v;
+}
+
+// Turns a label into a sound class by keyword (ignores capitals, spaces, - and _)
+static SoundClass mapLabel(const char* label) {
+  char n[48]; int k = 0;
+  for (const char* p = label; *p && k < 47; p++)
+    if (isalpha((unsigned char)*p)) n[k++] = (char)tolower((unsigned char)*p);
+  n[k] = 0;
+  if (strstr(n, "call")) return C_VOICE;
+  if (strstr(n, "bell")) return C_DOORBELL;
+  if (strstr(n, "fire") || strstr(n, "alarm") || strstr(n, "alam")) return C_ALARM;
+  if (strstr(n, "horn")) return C_EMERGENCY;
+  return C_NONE;
+}
+
+void micInit() {
+  i2s_chan_config_t c = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  i2s_new_channel(&c, NULL, &rx);
+  i2s_std_config_t s = {
+    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(16000),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+    .gpio_cfg = { .mclk = I2S_GPIO_UNUSED, .bclk = (gpio_num_t)PIN_SCK, .ws = (gpio_num_t)PIN_WS,
+                  .dout = I2S_GPIO_UNUSED, .din = (gpio_num_t)PIN_SD,
+                  .invert_flags = { false, false, false } },
+  };
+  s.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;  // L/R pin on GND. If silent, try I2S_STD_SLOT_RIGHT
+  i2s_channel_init_std_mode(rx, &s);
+  i2s_channel_enable(rx);
+}
+
+void audioTask(void*) {
+  static int32_t raw[256];
+  for (;;) {
+    size_t n = 0;
+    if (i2s_channel_read(rx, raw, sizeof(raw), &n, 100) != ESP_OK || n == 0) continue;
+    int cnt = n / 4;
+    xSemaphoreTake(ringMx, portMAX_DELAY);
+    for (int i = 0; i < cnt; i++) { ring[wr % WIN] = toS16(raw[i]); wr = wr + 1; }
+    xSemaphoreGive(ringMx);
+  }
+}
+
+static int eiGetData(size_t offset, size_t length, float* out) {
+  numpy::int16_to_float(&win[offset], out, length);
+  return 0;
+}
+
+SoundClass classify(float* conf) {
+  signal_t signal;
+  signal.total_length = EI_CLASSIFIER_RAW_SAMPLE_COUNT;
+  signal.get_data = &eiGetData;
+  ei_impulse_result_t result = {0};
+  if (run_classifier(&signal, &result, false) != EI_IMPULSE_OK) { *conf = 0; return C_NONE; }
+  int best = 0;
+  for (size_t i = 1; i < EI_CLASSIFIER_LABEL_COUNT; i++)
+    if (result.classification[i].value > result.classification[best].value) best = i;
+#if DEBUG_SCORES
+  for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++)
+    Serial.printf("%s=%.2f  ", result.classification[i].label, result.classification[i].value);
+  Serial.println();
+#endif
+  *conf = result.classification[best].value;
+  return labelMap[best];
+}
+
+void inferTask(void*) {
+  uint32_t lastRun = 0, lastFire[C_COUNT] = {0};
+  // a short gap (one missed window) does not reset the timer
+  const uint32_t GRACE_MS = (HOP * 1000UL / 16000UL) * 2 + 800;   // a short gap inside a long sound does not reset the timer
+  SoundClass cur = C_NONE; uint32_t runStart = 0, lastSeen = 0;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(40));
+    if (wr < WIN || wr - lastRun < HOP) continue;
+    if (muted || haptBusy || millis() < quietUntil) { lastRun = wr; cur = C_NONE; continue; }
+    xSemaphoreTake(ringMx, portMAX_DELAY);
+    uint32_t end = wr;
+    for (int i = 0; i < WIN; i++) win[i] = ring[(end - WIN + i) % WIN];
+    xSemaphoreGive(ringMx);
+    lastRun = end;
+    // loudness of this window
+    int64_t sq = 0;
+    for (int i = 0; i < WIN; i++) sq += (int32_t)win[i] * win[i];
+    uint32_t level = (uint32_t)sqrt((double)sq / WIN);
+#if DEBUG_SCORES
+    Serial.printf("level=%lu (gate %d)\n", (unsigned long)level, GATE_RMS);
+#endif
+    if (level < GATE_RMS) {   // too quiet: background, ignore
+      if (cur != C_NONE && millis() - lastSeen > GRACE_MS) cur = C_NONE;
+      continue;
+    }
+    float conf = 0;
+    uint32_t t0 = millis();
+    SoundClass c = classify(&conf);
+    uint32_t now = millis();
+#if DEBUG_SCORES
+    Serial.printf("AI took %lu ms\n", (unsigned long)(now - t0));
+#endif
+    if (c != C_NONE && conf >= CONF_MIN) {
+      // new sound, or the old one stopped for too long: start the timer again
+      if (c != cur || now - lastSeen > GRACE_MS) { cur = c; runStart = now; }
+      lastSeen = now;
+      Serial.printf("class=%d conf=%.2f heard for %lu ms (needs %lu)\n",
+                    c, conf, (unsigned long)(now - runStart), (unsigned long)HOLD_MS[c]);
+      if (now - runStart >= HOLD_MS[c] && now - lastFire[c] > COOLDOWN_MS[c]) {
+        uint8_t q = c;
+        Serial.printf(">>> TRIGGER: class=%d after %lu ms, conf=%.2f\n", c, (unsigned long)(now - runStart), conf);
+        xQueueSend(hapticQ, &q, 0);
+        lastFire[c] = now;
+        cur = C_NONE;
+      }
+    } else if (cur != C_NONE && now - lastSeen > GRACE_MS) {
+      cur = C_NONE;  // sound ended or it was noise
+    }
+  }
+}
+
+void motor(uint8_t pct) {
+  if (pct > MAX_DUTY) pct = MAX_DUTY;
+  ledcWrite(PIN_PWMA, (uint32_t)pct * 1023 / 100);
+}
+
+void motorStart() {  // soft start
+  motor(55); vTaskDelay(pdMS_TO_TICKS(10));
+  motor(70); vTaskDelay(pdMS_TO_TICKS(10));
+  motor(85); vTaskDelay(pdMS_TO_TICKS(10));
+  motor(100);
+}
+
+void playPulses(uint8_t n, uint16_t on, uint16_t gap) {
+  for (uint8_t i = 0; i < n; i++) {
+    motorStart();
+    vTaskDelay(pdMS_TO_TICKS(on));
+    motor(0);
+    if (i < n - 1) vTaskDelay(pdMS_TO_TICKS(gap));
+  }
+}
+
+void hapticTask(void*) {
+  uint8_t c;
+  for (;;) {
+    if (xQueueReceive(hapticQ, &c, portMAX_DELAY) != pdTRUE) continue;
+    haptBusy = true;
+    Serial.printf(">>> BUZZ code=%d  (1=calling 2=doorbell 3=fire 4=horn 250/251=button)\n", c);
+    if (c == 250) playPulses(2, 80, 100);       // feedback: muted
+    else if (c == 251) playPulses(1, 400, 0);   // feedback: unmuted
+    else if (c < C_COUNT) playPulses(PATTERNS[c].pulses, PATTERNS[c].onMs, PATTERNS[c].gapMs);
+    quietUntil = millis() + 800;  // ignore motor noise
+    haptBusy = false;
+  }
+}
+
+void handleButton() {
+  static bool last = true; static uint32_t t = 0;
+  bool now = digitalRead(PIN_BTN);
+  if (last && !now && millis() - t > 200) {
+    t = millis(); muted = !muted;
+    Serial.printf(">>> BUTTON pressed, muted=%d\n", (int)muted);
+    uint8_t q = muted ? 250 : 251;
+    xQueueSend(hapticQ, &q, 0);
+  }
+  last = now;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+  Serial.println();
+  Serial.println("=== SOUND ALERT START ===");
+  Serial.println("Your model labels and what each one does:");
+  const char* names[] = {"NO BUZZ (noise)", "1 buzz (peoplecalling)", "2 buzzes (doorbell)",
+                         "3 buzzes (firealarm)", "2 long buzzes (horn)"};
+  for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
+    labelMap[i] = mapLabel(ei_classifier_inferencing_categories[i]);
+    Serial.printf("  \"%s\"  ->  %s\n", ei_classifier_inferencing_categories[i], names[labelMap[i]]);
+  }
+  Serial.printf("Window = %d samples\n", (int)WIN);
+  pinMode(PIN_BTN, INPUT_PULLUP);
+  ledcAttach(PIN_PWMA, 20000, 10);
+  motor(0);
+  ring = (int16_t*)calloc(WIN, sizeof(int16_t));
+  win = (int16_t*)calloc(WIN, sizeof(int16_t));
+  if (!ring || !win) { Serial.println("Not enough RAM for the audio buffers"); while (1) delay(1000); }
+  ringMx = xSemaphoreCreateMutex();
+  hapticQ = xQueueCreate(4, sizeof(uint8_t));
+  micInit();
+  xTaskCreatePinnedToCore(audioTask, "audio", 4096, NULL, 5, NULL, 0);
+  xTaskCreatePinnedToCore(hapticTask, "haptic", 3072, NULL, 4, NULL, 0);
+  xTaskCreatePinnedToCore(inferTask, "infer", 24576, NULL, 2, NULL, 1);
+}
+
+void loop() {
+#if USE_BUTTON
+  handleButton();
+#endif
+  delay(10);
+}
