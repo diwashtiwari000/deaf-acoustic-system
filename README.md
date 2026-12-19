@@ -10,8 +10,7 @@
 ---
 ---
 
-## Overview
-
+## Overview 
 The Smart Deaf Assistance System listens to the environment, recognizes important sounds with a machine-learning model that runs on a microcontroller, and tells the user what happened through distinct vibration patterns. It works offline, needs no phone or cloud service, and uses low-cost hardware.
 
 ## Problem
