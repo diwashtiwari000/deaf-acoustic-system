@@ -2,7 +2,7 @@
 
 > An AI-powered environmental sound recognition and vibration alert device for deaf and hard-of-hearing people.
 
-**Team:** [srijinians 2]  
+**Team:** [srijianians 2]  
 **Members:** [Diwash Tiwari], [Pritesh Kumar], [Nirvan Chaudhary],[Ananda Pun]  
 **Hackathon:** [ISTS CATALYST HACKATHON -2026], [19-20 DEC]  
 **Demo video:** [NO DEMO VIDEO TAKEN]
