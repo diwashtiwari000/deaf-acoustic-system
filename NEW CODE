@@ -1,0 +1,146 @@
+// SOUND ALERT - v11 VOICE CHECK (measuring only: no motor, no AI)
+// Board: ESP32 Dev Module, ESP32 Arduino core 3.x, Serial Monitor 115200 baud.
+// Pins: mic WS=D4, SCK=D5, SD=D18.
+//
+// Purpose: see how loud YOUR voice, the background and a phone sound look to the ESP32 mic.
+//
+// Type a letter in the top box of the Serial Monitor and press Enter. It records for 8 seconds:
+//   b = background (people talking near you, room noise). Make no sound yourself.
+//   v = your voice: say a word several times, normal voice, at the distance you will use
+//   w = your voice LOUD: shout the same word
+//   p = phone sound held close to the mic (horn, fire alarm or doorbell)
+//   s = show the summary table (copy it and send it to me)
+//   r = reset all results
+//
+// Two numbers are measured for each recording:
+//   ALL  = loudness of everything the mic hears
+//   HIGH = loudness of only the high-pitched part (above about 1500 Hz)
+// "avg" is the typical level, "max" is the highest moment.
+
+#include <Arduino.h>
+#include <math.h>
+#include "driver/i2s_std.h"
+
+#define PIN_WS 4
+#define PIN_SCK 5
+#define PIN_SD 18
+
+static i2s_chan_handle_t rx;
+
+void micInit() {
+  i2s_chan_config_t c = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  i2s_new_channel(&c, NULL, &rx);
+  i2s_std_config_t s = {
+    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(16000),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+    .gpio_cfg = { .mclk = I2S_GPIO_UNUSED, .bclk = (gpio_num_t)PIN_SCK, .ws = (gpio_num_t)PIN_WS,
+                  .dout = I2S_GPIO_UNUSED, .din = (gpio_num_t)PIN_SD,
+                  .invert_flags = { false, false, false } },
+  };
+  s.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+  i2s_channel_init_std_mode(rx, &s);
+  i2s_channel_enable(rx);
+}
+
+// High-pass filter (two stages) at about 1500 Hz
+static float hpA = 0;
+void setHp(float hz) {
+  float rc = 1.0f / (2.0f * 3.14159f * hz);
+  float dt = 1.0f / 16000.0f;
+  hpA = rc / (rc + dt);
+}
+
+// Reads about 16 ms of sound. Returns loudness of everything (all) and of the high part (high).
+bool readLevels(float &all, float &high) {
+  static int32_t buf[256];
+  static float x1p = 0, y1p = 0, x2p = 0, y2p = 0, dc = 0;
+  size_t n = 0;
+  if (i2s_channel_read(rx, buf, sizeof(buf), &n, 100) != ESP_OK || n == 0) return false;
+  int cnt = n / 4;
+  double sqAll = 0, sqHigh = 0;
+  for (int i = 0; i < cnt; i++) {
+    float x = (float)(buf[i] >> 8);
+    dc = 0.999f * dc + 0.001f * x;          // remove constant offset
+    float xa = x - dc;
+    sqAll += (double)xa * xa;
+    float y1 = hpA * (y1p + x - x1p);  x1p = x;  y1p = y1;
+    float y2 = hpA * (y2p + y1 - x2p); x2p = y1; y2p = y2;
+    sqHigh += (double)y2 * y2;
+  }
+  all = (float)sqrt(sqAll / cnt);
+  high = (float)sqrt(sqHigh / cnt);
+  return true;
+}
+
+struct Result {
+  bool done = false;
+  float allAvg = 0, allMax = 0, highAvg = 0, highMax = 0;
+};
+Result res[4];                       // 0=background 1=voice 2=loud voice 3=phone
+const char* names[4] = { "background", "my voice", "my voice LOUD", "phone sound" };
+
+void record(int idx) {
+  Serial.printf("\n--- Recording '%s' for 8 seconds. Start now! ---\n", names[idx]);
+  uint32_t t0 = millis(), lastPrint = 0;
+  double sA = 0, sH = 0; long cnt = 0;
+  float mA = 0, mH = 0;
+  float winA = 0, winH = 0;          // peak in the last 250 ms (for printing)
+  while (millis() - t0 < 8000) {
+    float a, h;
+    if (!readLevels(a, h)) continue;
+    sA += a; sH += h; cnt++;
+    if (a > mA) mA = a;
+    if (h > mH) mH = h;
+    if (a > winA) winA = a;
+    if (h > winH) winH = h;
+    if (millis() - lastPrint > 250) {
+      lastPrint = millis();
+      Serial.printf("ALL=%.0f HIGH=%.0f\n", winA, winH);
+      winA = 0; winH = 0;
+    }
+  }
+  res[idx].done = true;
+  res[idx].allAvg = cnt ? sA / cnt : 0;
+  res[idx].highAvg = cnt ? sH / cnt : 0;
+  res[idx].allMax = mA;
+  res[idx].highMax = mH;
+  Serial.printf("--- '%s' done: ALL avg=%.0f max=%.0f | HIGH avg=%.0f max=%.0f ---\n",
+                names[idx], res[idx].allAvg, mA, res[idx].highAvg, mH);
+}
+
+void summary() {
+  Serial.println("\n===== SUMMARY (copy everything below and send it) =====");
+  Serial.println("sound              | ALL avg   ALL max  | HIGH avg  HIGH max");
+  for (int i = 0; i < 4; i++) {
+    if (!res[i].done) { Serial.printf("%-18s | not recorded\n", names[i]); continue; }
+    Serial.printf("%-18s | %8.0f %8.0f  | %8.0f %8.0f\n", names[i],
+                  res[i].allAvg, res[i].allMax, res[i].highAvg, res[i].highMax);
+  }
+  Serial.println("===== END =====");
+}
+
+void help() {
+  Serial.println("Type + Enter:  b=background  v=my voice  w=my voice LOUD  p=phone sound  s=summary  r=reset");
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+  Serial.println("\n=== SOUND ALERT v11 VOICE CHECK (no motor) ===");
+  setHp(1500);
+  micInit();
+  help();
+}
+
+void loop() {
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == 'b') record(0);
+    else if (ch == 'v') record(1);
+    else if (ch == 'w') record(2);
+    else if (ch == 'p') record(3);
+    else if (ch == 's') summary();
+    else if (ch == 'r') { for (int i = 0; i < 4; i++) res[i] = Result(); Serial.println("All results cleared."); help(); }
+  }
+  float a, h; readLevels(a, h);      // keep the mic running between recordings
+}
